@@ -1,0 +1,91 @@
+name: Build M31 kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "Defconfig name(s). Leave empty to auto-detect"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      INPUT_DEFCONFIG: ${{ inputs.defconfig }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-14 lld-14 llvm-14 bc bison flex libssl-dev libelf-dev \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi cpio lz4 zip python3
+          echo "/usr/lib/llvm-14/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: |
+          set -o pipefail
+          CONFIGS="$INPUT_DEFCONFIG"
+          if [ -z "$CONFIGS" ]; then
+            CONFIGS=$(ls arch/arm64/configs | grep -E 'm31([^s]|$)' || true)
+            if [ "$(echo "$CONFIGS" | grep -c .)" != "1" ]; then
+              echo "Could not pick a defconfig. Available:"
+              ls -R arch/arm64/configs
+              exit 1
+            fi
+          fi
+          echo "Using: $CONFIGS"
+
+          M="make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld
+             AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+             CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-
+             CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
+
+          $M $CONFIGS
+          if [ -f tweaks.config ]; then
+            scripts/kconfig/merge_config.sh -m -O out out/.config tweaks.config
+            $M olddefconfig
+          fi
+          $M Image 2>&1 | tee build.log
+
+      - name: Make flashable zip
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          rm -rf ak3/.git ak3/.github
+          cp out/arch/arm64/boot/Image ak3/
+          cat > ak3/anykernel.sh <<'EOF'
+          properties() { '
+          kernel.string=Custom M31 kernel
+          do.devicecheck=1
+          do.modules=0
+          do.cleanup=1
+          device.name1=m31
+          device.name2=m31nsxx
+          '; }
+          BLOCK=boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          EOF
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: m31-kernel
+          path: ak3/
+          include-hidden-files: true
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: build-log
+          path: |
+            build.log
+            out/.config
+          include-hidden-files: true
+          if-no-files-found: ignore
